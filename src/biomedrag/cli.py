@@ -19,23 +19,27 @@ def _table(rows: list[dict], cols: list[str]) -> str:
 def cmd_evaluate(a) -> None:
     from biomedrag.evaluate import evaluate
 
-    report, retriever = evaluate(a.encoder, tuple(a.rerankers))
+    report, parts = evaluate(a.encoder, tuple(a.rerankers), rerank_stages=tuple(a.rerank_stages))
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(report, indent=1))
     rows = [{"config": c["label"], "dev nDCG@10": c["dev"]["ndcg@10"], **{f"test {k}": v for k, v in c["test"].items()},
              "dev p95 ms": c["latency"]["p95_ms"]} for c in report["configs"]]
     print(_table(rows, ["config", "dev nDCG@10", "test ndcg@10", "test mrr@10", "test recall@10", "test recall@100",
                         "dev p95 ms"]))
-    print("\nChosen on dev (latency on " + report["device"] + "):")
+    print(f"\nHybrid fusion chosen on dev: {report['hybrid_chosen_on_dev']}")
+    print("Chosen on dev (latency on " + report["device"] + "):")
     print(_table([{"config": c["label"], "test nDCG@10": c["test"]["ndcg@10"],
                    "p50 ms": c["latency"]["p50_ms"], "p95 ms": c["latency"]["p95_ms"]} for c in report["chosen"]],
                  ["config", "test nDCG@10", "p50 ms", "p95 ms"]))
     if a.register:
+        from biomedrag.lexical import build_first_stage
         from biomedrag.registry import register
         from biomedrag.retrieve import SearchConfig
 
         for c in report["chosen"]:
-            cfg = SearchConfig(report["encoder"], c["reranker"], c["rerank_k"])
+            cfg = SearchConfig(report["encoder"], c["reranker"], c["rerank_k"], first_stage=c["first_stage"],
+                               fusion=c["fusion"], alpha=c["alpha"])
+            retriever = build_first_stage(cfg, parts["dense"].docs, dense=parts["dense"], bm25=parts["bm25"])
             v = register(cfg, retriever, c["dev"], c["test"], c["latency"],
                          {"dataset": report["dataset"], "device": report["device"]})
             print(f"registered {cfg.label} as version {v}")
@@ -84,9 +88,13 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("download", help="fetch BEIR SciFact from the Hugging Face Hub")
     s.set_defaults(func=lambda a: print(__import__("biomedrag.data", fromlist=["download"]).download()))
 
-    s = sub.add_parser("evaluate", help="dense vs dense+cross-encoder on SciFact (dev-chosen, test-reported)")
+    s = sub.add_parser("evaluate", help="dense / BM25 / hybrid, each + cross-encoder, on SciFact "
+                                        "(dev-chosen, test-reported)")
     s.add_argument("--encoder", default=DEFAULT_ENCODER)
     s.add_argument("--rerankers", nargs="*", default=list(DEFAULT_RERANKERS))
+    s.add_argument("--rerank-stages", nargs="*", default=["dense", "bm25", "hybrid"],
+                   choices=["dense", "bm25", "hybrid"],
+                   help="first stages to re-rank (hybrid = the fusion chosen on dev)")
     s.add_argument("--out", type=Path, default=Path("results/scifact_report.json"))
     s.add_argument("--register", action="store_true", help="register each chosen config as a model version")
     s.set_defaults(func=cmd_evaluate)
