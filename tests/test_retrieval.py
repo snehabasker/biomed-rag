@@ -79,15 +79,25 @@ def test_load_rejects_unknown_split_and_keeps_only_labelled_queries(beir_root):
 
 
 def test_evaluate_end_to_end_on_tiny_dataset(beir_root):
-    report, _ = evaluate("fake-enc", ("fake-ce",), ks=(2, 4), latency_queries=2)
+    report, parts = evaluate("fake-enc", ("fake-ce",), ks=(2, 4), latency_queries=2, alphas=(0.3,))
     labels = [c["label"] for c in report["configs"]]
-    assert labels == ["dense", "dense+fake-ce@2", "dense+fake-ce@4"]
+    hyb = report["hybrid_chosen_on_dev"]
+    assert hyb in ("hybrid-rrf", "hybrid-linear(a=0.3)")
+    assert labels == ["dense", "bm25", "hybrid-rrf", "hybrid-linear(a=0.3)",
+                      "dense+fake-ce@2", "dense+fake-ce@4", "bm25+fake-ce@2", "bm25+fake-ce@4",
+                      f"{hyb}+fake-ce@2", f"{hyb}+fake-ce@4"]
     assert report["queries"] == {"dev(train)": 2, "test": 2}
     chosen = report["chosen"]
-    assert [c["reranker"] for c in chosen] == [None, "fake-ce"]
+    assert [c["reranker"] for c in chosen] == [None, "fake-ce"] * 3
+    assert [c["first_stage"] for c in chosen] == ["dense"] * 2 + ["bm25"] * 2 + ["hybrid"] * 2
     assert all("p95_ms" in c["latency"] for c in report["configs"])
-    assert chosen[1]["within_budget"]
+    assert all(c["within_budget"] for c in chosen if c["reranker"])
     assert all(0.0 <= c["test"]["ndcg@10"] <= 1.0 for c in report["configs"])
+    assert set(parts) == {"dense", "bm25"}
+
+    only_dense, _ = evaluate("fake-enc", ("fake-ce",), ks=(2,), latency_queries=2, alphas=(),
+                             rerank_stages=("dense",))
+    assert [c["label"] for c in only_dense["configs"]] == ["dense", "bm25", "hybrid-rrf", "dense+fake-ce@2"]
 
 
 def test_searcher_returns_top_k(beir_root):

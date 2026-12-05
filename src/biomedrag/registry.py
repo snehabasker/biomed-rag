@@ -2,10 +2,11 @@
 `champion` alias moves only through a promotion gate.
 
 A registered version is a self-contained pyfunc model. It holds:
-* the search config (encoder, re-ranker, rerank_k, top_k),
-* the corpus and its precomputed, normalized embeddings,
+* the search config (first stage, fusion, encoder, re-ranker, rerank_k, top_k),
+* the corpus and, unless the first stage is BM25 only, its precomputed normalized embeddings,
 so `mlflow.pyfunc.load_model("models:/biomed-retriever@champion")` can search without
-re-embedding anything. The neural weights are referenced by Hugging Face id, not copied.
+re-embedding anything. The BM25 index is rebuilt from the stored corpus on load (about a
+second for SciFact). The neural weights are referenced by Hugging Face id, not copied.
 
 Promotion gate (`promote`):
 1. **Quality:** dev nDCG@10 must beat the current champion's by at least `min_gain`. The
@@ -33,7 +34,8 @@ import numpy as np
 from mlflow import MlflowClient
 
 from biomedrag.data import Doc, data_root
-from biomedrag.retrieve import DenseRetriever, SearchConfig, Searcher
+from biomedrag.lexical import build_first_stage
+from biomedrag.retrieve import SearchConfig, Searcher
 
 MODEL_NAME = "biomed-retriever"
 EXPERIMENT = "biomed-retrieval"
@@ -61,8 +63,10 @@ class RetrieverModel(mlflow.pyfunc.PythonModel):
     def load_context(self, context) -> None:
         cfg = json.loads(Path(context.artifacts["config"]).read_text())
         docs = [Doc(**d) for d in json.loads(Path(context.artifacts["docs"]).read_text())]
-        emb = np.load(context.artifacts["embeddings"])
-        self.searcher = Searcher(SearchConfig(**cfg), DenseRetriever(cfg["encoder"], docs, emb))
+        emb_path = context.artifacts.get("embeddings")
+        emb = np.load(emb_path) if emb_path else None
+        cfg = SearchConfig(**cfg)
+        self.searcher = Searcher(cfg, build_first_stage(cfg, docs, emb))
 
     def predict(self, context, model_input, params=None):
         queries = list(model_input["query"]) if hasattr(model_input, "columns") else list(model_input)
@@ -75,24 +79,28 @@ def _flat(prefix: str, metrics: dict) -> dict:
     return {f"{prefix}_{k.replace('@', '_at_')}": v for k, v in metrics.items()}
 
 
-def register(cfg: SearchConfig, retriever: DenseRetriever, dev: dict, test: dict, latency: dict,
+def register(cfg: SearchConfig, retriever, dev: dict, test: dict, latency: dict,
              extra_tags: dict | None = None) -> str:
-    """Log one evaluated configuration as an MLflow run and register it as a new version."""
+    """Log one evaluated configuration as an MLflow run and register it as a new version.
+    `retriever` is the config's stage-1 retriever (it supplies the corpus and any embeddings)."""
     client = _setup()
     with tempfile.TemporaryDirectory() as tmp, mlflow.start_run(run_name=cfg.label) as run:
         tmp = Path(tmp)
         (tmp / "config.json").write_text(json.dumps(asdict(cfg)))
         (tmp / "docs.json").write_text(json.dumps([asdict(d) for d in retriever.docs]))
-        np.save(tmp / "embeddings.npy", retriever.embeddings)
+        artifacts = {"config": str(tmp / "config.json"), "docs": str(tmp / "docs.json")}
+        if getattr(retriever, "embeddings", None) is not None:
+            np.save(tmp / "embeddings.npy", retriever.embeddings)
+            artifacts["embeddings"] = str(tmp / "embeddings.npy")
         mlflow.log_params({k: str(v) for k, v in asdict(cfg).items()})
         mlflow.log_metrics({**_flat("dev", dev), **_flat("test", test),
                             "latency_p50_ms": latency["p50_ms"], "latency_p95_ms": latency["p95_ms"]})
         mlflow.set_tags({"label": cfg.label, **(extra_tags or {})})
         info = mlflow.pyfunc.log_model(
             name="model", python_model=RetrieverModel(),
-            artifacts={"config": str(tmp / "config.json"), "docs": str(tmp / "docs.json"),
-                       "embeddings": str(tmp / "embeddings.npy")},
-            pip_requirements=["sentence-transformers>=3.0", "faiss-cpu>=1.8", "numpy>=1.26", "torch"],
+            artifacts=artifacts,
+            pip_requirements=["sentence-transformers>=3.0", "faiss-cpu>=1.8", "numpy>=1.26", "torch",
+                              "scipy>=1.11", "PyStemmer>=2.2"],
             registered_model_name=MODEL_NAME,
         )
         version = str(info.registered_model_version)

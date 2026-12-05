@@ -75,22 +75,40 @@ class Reranker:
         return [Hit(head[i].doc, float(s[i]), "rerank") for i in order] + tail
 
 
+FIRST_STAGES = ("dense", "bm25", "hybrid")
+FUSIONS = ("rrf", "linear")
+
+
 @dataclass(frozen=True)
 class SearchConfig:
+    """`first_stage`, `fusion` and `alpha` default to plain dense retrieval, so versions
+    registered before hybrid search existed still load with their original behaviour."""
+
     encoder: str = "sentence-transformers/all-MiniLM-L6-v2"
     reranker: str | None = None
     rerank_k: int = 0
     top_k: int = 10
+    first_stage: str = "dense"  # dense | bm25 | hybrid
+    fusion: str = "rrf"  # hybrid only: rrf | linear
+    alpha: float = 0.5  # hybrid linear only: weight of the dense score
+
+    @property
+    def stage_label(self) -> str:
+        if self.first_stage != "hybrid":
+            return self.first_stage
+        return "hybrid-rrf" if self.fusion == "rrf" else f"hybrid-linear(a={self.alpha:g})"
 
     @property
     def label(self) -> str:
         if not self.reranker:
-            return "dense"
-        return f"dense+{self.reranker.split('/')[-1]}@{self.rerank_k}"
+            return self.stage_label
+        return f"{self.stage_label}+{self.reranker.split('/')[-1]}@{self.rerank_k}"
 
 
 class Searcher:
-    def __init__(self, cfg: SearchConfig, retriever: DenseRetriever):
+    """`retriever` is any stage-1 retriever with `search(queries, k)`: dense, BM25 or hybrid."""
+
+    def __init__(self, cfg: SearchConfig, retriever):
         self.cfg = cfg
         self.retriever = retriever
         self.reranker = Reranker(cfg.reranker) if cfg.reranker else None

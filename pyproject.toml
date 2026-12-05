@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "biomedrag"
 version = "0.1.0"
-description = "Biomedical RAG retrieval: dense retrieval + cross-encoder re-ranking, measured on BEIR SciFact, with MLflow model registry and gated promotion"
+description = "Biomedical RAG retrieval: dense, BM25 and hybrid (RRF / weighted) first stage + cross-encoder re-ranking, measured on BEIR SciFact, with MLflow model registry and gated promotion"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -13,6 +13,8 @@ dependencies = [
     "numpy>=1.26",
     "pyarrow>=15",
     "faiss-cpu>=1.8",
+    "scipy>=1.11",
+    "PyStemmer>=2.2",
     "sentence-transformers>=3.0",
     "huggingface-hub>=0.24",
     "mlflow>=3.1,<4",
